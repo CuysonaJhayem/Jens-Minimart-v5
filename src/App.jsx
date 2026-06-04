@@ -187,6 +187,14 @@ export default function App() {
   const [debtPayModal, setDebtPayModal] = useState(null);
   const [debtHistModal, setDebtHistModal] = useState(null);
 
+  // ─── CREDIT LIST STATE ────────────────────────────────────────────────────
+  const [creditCustomers, setCreditCustomers] = useState([]);
+  const [creditMgmtModal, setCreditMgmtModal] = useState(false);
+  const [newCreditName, setNewCreditName] = useState("");
+  const [newCreditNotes, setNewCreditNotes] = useState("");
+  const [selectedDebtor, setSelectedDebtor] = useState(null);
+  const [creditSearch, setCreditSearch] = useState("");
+
   const [newProd, setNewProd] = useState({ name:"", price:"", category:"Others" });
   const [utangName, setUtangName] = useState("");
   const [cashInput, setCashInput] = useState("");
@@ -196,20 +204,30 @@ export default function App() {
   const [editDebtName, setEditDebtName] = useState("");
   const [timbangModal, setTimbangModal] = useState(null);
   const [timbangQty, setTimbangQty] = useState("");
+  const [chargeModal, setChargeModal] = useState(false);
+  const [chargeInput, setChargeInput] = useState("");
+  const [chargeName, setChargeName] = useState("");
+  const [qtyModal, setQtyModal] = useState(null);
+  const [qtyInput, setQtyInput] = useState("1");
+  const [showGrid, setShowGrid] = useState(true);
+  const cartScrollRef = useRef(null);
+  const [posSearch, setPosSearch] = useState("");
 
   const showToast = (msg, color = G.bright) => { setToast({ msg, color }); setTimeout(() => setToast(null), 3000); };
 
   const loadData = async () => {
     setLoading(true);
     try {
-      const [prodRes, debtRes, salesRes] = await Promise.all([
+      const [prodRes, debtRes, salesRes, creditRes] = await Promise.all([
         supabase.from("products").select("*").order("created_at"),
         supabase.from("debts").select("*, debt_history(*)").order("created_at"),
         supabase.from("sales").select("*").order("date", { ascending: false }),
+        supabase.from("credit_customers").select("*").order("name"),
       ]);
       if (prodRes.data)  setProducts(prodRes.data);
       if (debtRes.data)  setDebts(debtRes.data.map(d => ({ ...d, history: d.debt_history || [] })));
       if (salesRes.data) setSales(salesRes.data);
+      if (creditRes.data) setCreditCustomers(creditRes.data);
     } catch (e) {
       showToast("⚠️ Dili ma-connect sa database", G.red);
     }
@@ -231,6 +249,9 @@ export default function App() {
         setSales(prev => [payload.new, ...prev]);
       })
       .on("postgres_changes", { event: "*", schema: "public", table: "debts" }, () => {
+        loadData();
+      })
+      .on("postgres_changes", { event: "*", schema: "public", table: "credit_customers" }, () => {
         loadData();
       })
       .subscribe((status) => {
@@ -256,6 +277,7 @@ export default function App() {
   const cash = parseFloat(cashInput)||0;
 
   const addToCart = (product, customPrice = null, customLabel = null) => {
+    setShowGrid(false); // auto-hide grid when adding to cart
     if (customPrice !== null) {
       setCart(prev => [...prev, { ...product, barcode: product.barcode + "_" + Date.now(), price: customPrice, qty: 1, label: customLabel || product.name }]);
       return;
@@ -272,7 +294,7 @@ export default function App() {
     if (found) {
       setScanning(false);
       if (found.is_timbang) { setTimbangModal(found); setTimbangQty(""); }
-      else { addToCart(found); showToast(`✅ ${found.name} added!`); }
+      else { setQtyModal(found); setQtyInput("1"); }
     } else { setNewProductModal(code); setNewProd({ name:"", price:"", is_timbang: false, category:"Others" }); setScanning(false); }
   };
 
@@ -288,8 +310,20 @@ export default function App() {
     setNewProductModal(null); setSyncing(false);
   };
 
-  const updateQty = (barcode, delta) =>
+  const updateQty = (barcode, delta) => {
+    const scrollEl = cartScrollRef.current;
+    const savedScroll = scrollEl ? scrollEl.scrollTop : 0;
     setCart(prev => prev.map(i => i.barcode===barcode ? {...i,qty:Math.max(0,i.qty+delta)} : i).filter(i=>i.qty>0));
+    if (scrollEl) requestAnimationFrame(() => { scrollEl.scrollTop = savedScroll; });
+  };
+
+  const addCharge = () => {
+    const amt = parseFloat(chargeInput);
+    if (!amt || amt <= 0) return;
+    const label = chargeName.trim() ? `${chargeName.trim()} (₱${amt})` : `Extra Charge (₱${amt})`;
+    addToCart({ id: "charge_" + Date.now(), name: label, barcode: "CHARGE_" + Date.now(), price: amt, is_timbang: false }, amt, label);
+    setChargeModal(false); setChargeInput(""); showToast(`✅ Added extra charge of ₱${amt}`, G.blue);
+  };
 
   const processCash = async () => {
     setSyncing(true);
@@ -300,25 +334,65 @@ export default function App() {
   };
 
   const processUtang = async () => {
-    if (!utangName.trim()) return;
+    if (!selectedDebtor) return;
+    const nameToUse = selectedDebtor.name;
     setSyncing(true);
     const { data: saleData } = await supabase.from("sales").insert({ items: cart, total: cartTotal, type: "utang", date: new Date().toISOString() }).select().single();
     if (saleData) setSales(prev => [saleData, ...prev]);
-    const ex = debts.find(d => d.name.toLowerCase() === utangName.toLowerCase());
+    const ex = debts.find(d => d.name.toLowerCase() === nameToUse.toLowerCase());
     if (ex) {
       const newBalance = Number(ex.balance) + cartTotal;
       await supabase.from("debts").update({ balance: newBalance }).eq("id", ex.id);
       const { data: histData } = await supabase.from("debt_history").insert({ debt_id: ex.id, items: cart, total: cartTotal, date: new Date().toISOString() }).select().single();
       setDebts(prev => prev.map(d => d.id === ex.id ? { ...d, balance: newBalance, history: [histData, ...d.history] } : d));
     } else {
-      const { data: debtData } = await supabase.from("debts").insert({ name: utangName, balance: cartTotal }).select().single();
+      const { data: debtData } = await supabase.from("debts").insert({ name: nameToUse, balance: cartTotal }).select().single();
       if (debtData) {
         const { data: histData } = await supabase.from("debt_history").insert({ debt_id: debtData.id, items: cart, total: cartTotal, date: new Date().toISOString() }).select().single();
         setDebts(prev => [...prev, { ...debtData, history: [histData] }]);
       }
     }
-    showToast(`✅ Utang ni ${utangName} recorded!`, G.orange);
-    setCart([]); setUtangModal(false); setUtangName(""); setSyncing(false);
+    showToast(`✅ Utang ni ${nameToUse} recorded!`, G.orange);
+    setCart([]); setUtangModal(false); setSelectedDebtor(null); setSyncing(false);
+  };
+
+  // ─── CREDIT LIST CRUD ─────────────────────────────────────────────────────
+  const addCreditCustomer = async () => {
+    if (!newCreditName.trim()) return;
+    const exists = creditCustomers.some(c => c.name.toLowerCase() === newCreditName.trim().toLowerCase());
+    if (exists) { showToast("⚠️ Naa nay mao ato nga ngalan!", G.orange); return; }
+    setSyncing(true);
+    const { data, error } = await supabase.from("credit_customers").insert({ name: newCreditName.trim(), notes: newCreditNotes.trim() || null }).select().single();
+    if (data) {
+      setCreditCustomers(prev => [...prev, data].sort((a,b)=>a.name.localeCompare(b.name)));
+      showToast(`✅ ${data.name} gidugang sa Credit List!`, G.bright);
+      setNewCreditName(""); setNewCreditNotes("");
+    } else { showToast("❌ Error saving", G.red); }
+    setSyncing(false);
+  };
+
+  const removeCreditCustomer = async (id, name) => {
+    setSyncing(true);
+    await supabase.from("credit_customers").delete().eq("id", id);
+    setCreditCustomers(prev => prev.filter(c => c.id !== id));
+    showToast(`🗑️ ${name} gikuha sa Credit List`, G.red);
+    setSyncing(false);
+  };
+
+  // Add to credit list AND immediately select — para dili na kinahanglan mag-balik-balik
+  const addCreditCustomerAndSelect = async (name, notes = "") => {
+    if (!name.trim()) return;
+    const exists = creditCustomers.find(c => c.name.toLowerCase() === name.trim().toLowerCase());
+    if (exists) { setSelectedDebtor(exists); setCreditSearch(""); return; }
+    setSyncing(true);
+    const { data } = await supabase.from("credit_customers").insert({ name: name.trim(), notes: notes.trim() || null }).select().single();
+    if (data) {
+      setCreditCustomers(prev => [...prev, data].sort((a,b)=>a.name.localeCompare(b.name)));
+      setSelectedDebtor(data);
+      setCreditSearch("");
+      showToast(`✅ ${data.name} gidugang sa Credit List!`, G.bright);
+    } else { showToast("❌ Error saving", G.red); }
+    setSyncing(false);
   };
 
   const payDebt = async () => {
@@ -383,13 +457,21 @@ export default function App() {
   );
 
   // ─── POS TAB ─────────────────────────────────────────────────────────────
-  const POSTab = () => {
-    const [search, setSearch] = useState("");
-    const results = search.trim().length > 0 ? products.filter(p => p.name.toLowerCase().includes(search.toLowerCase())) : [];
+  const renderPOSTab = () => {
+    const search = posSearch;
+    const setSearch = setPosSearch;
+    const filteredProds = search.trim().length > 0
+      ? products.filter(p => p.name.toLowerCase().includes(search.toLowerCase()))
+      : [];
+    const handleTap = (p) => {
+      if (p.is_timbang) { setTimbangModal(p); setTimbangQty(""); setSearch(""); }
+      else { setQtyModal(p); setQtyInput("1"); setSearch(""); }
+    };
     return (
       <div style={{ display:"flex",flexDirection:"column",height:"calc(100vh - 68px)",overflow:"hidden" }}>
+        {/* Header */}
         <div style={{ ...sHeader,flexShrink:0 }}>
-          <div style={{ display:"flex",alignItems:"center",gap:10,marginBottom:12 }}>
+          <div style={{ display:"flex",alignItems:"center",gap:10,marginBottom:10 }}>
             <img src="/icon.png" alt="Jen's Mini Mart" style={{ width:42,height:42,borderRadius:10,objectFit:"cover",flexShrink:0 }}/>
             <div style={{ flex:1 }}>
               <div style={{ fontWeight:800,fontSize:18,color:G.text,letterSpacing:-0.5 }}>Jen's Mini Mart</div>
@@ -409,33 +491,36 @@ export default function App() {
               style={{ width:"100%",background:G.dark,border:`1.5px solid ${search?G.bright:G.border}`,borderRadius:10,padding:"10px 12px 10px 36px",color:G.text,fontSize:14,outline:"none",boxSizing:"border-box" }}/>
             {search && <button onClick={()=>setSearch("")} style={{ position:"absolute",right:10,top:"50%",transform:"translateY(-50%)",background:"none",border:"none",cursor:"pointer",padding:2 }}><Icon name="x" size={15} color={G.muted}/></button>}
           </div>
-          {results.length > 0 && (
-            <div style={{ marginTop:8,background:G.dark,border:`1px solid ${G.bright}44`,borderRadius:10,overflow:"hidden",maxHeight:180,overflowY:"auto" }}>
-              {results.map(p=>(
-                <button key={p.id} onClick={()=>{ if(p.is_timbang){setTimbangModal(p);setTimbangQty("");setSearch("");}else{addToCart(p);setSearch(""); } }}
-                  style={{ width:"100%",background:"none",border:"none",borderBottom:`1px solid ${G.border}`,padding:"10px 14px",cursor:"pointer",display:"flex",justifyContent:"space-between",alignItems:"center",textAlign:"left" }}>
-                  <div>
-                    <div style={{ color:G.text,fontWeight:600,fontSize:14 }}>{p.name}</div>
-                    <div style={{ color:G.muted,fontSize:11,fontFamily:"monospace",marginTop:1 }}>{p.barcode}</div>
-                  </div>
-                  <div style={{ display:"flex",alignItems:"center",gap:10 }}>
-                    <span style={{ color:G.bright,fontWeight:700,fontSize:15 }}>{fmt(p.price)}</span>
-                    <div style={{ background:G.green,borderRadius:6,width:26,height:26,display:"flex",alignItems:"center",justifyContent:"center" }}><Icon name="plus" size={14} color={G.white}/></div>
-                  </div>
-                </button>
-              ))}
-            </div>
-          )}
-          {search.trim().length > 1 && results.length === 0 && (
-            <div style={{ marginTop:8,background:G.dark,border:`1px solid ${G.border}`,borderRadius:10,padding:"12px 14px",display:"flex",justifyContent:"space-between",alignItems:"center" }}>
-              <span style={{ color:G.muted,fontSize:13 }}>"{search}" not found</span>
-              <Btn onClick={()=>{ setNewProductModal("MANUAL-"+Date.now()); setNewProd({name:search,price:"",category:"Others"}); setSearch(""); }} color={G.green} small>
-                <Icon name="plus" size={13} color={G.white}/> Add
-              </Btn>
-            </div>
-          )}
         </div>
-        <div style={{ flex:1,overflowY:"auto",padding:"10px 14px 0" }}>
+
+        {/* Products Grid — shows only when searching */}
+        {search.trim().length > 0 && (
+          <div style={{ flexShrink:0,borderBottom:`1px solid ${G.border}`,background:G.card,padding:"8px 10px",maxHeight:220,overflowY:"auto" }}>
+            {filteredProds.length === 0 ? (
+              <div style={{ display:"flex",justifyContent:"space-between",alignItems:"center",padding:"6px 4px" }}>
+                <span style={{ color:G.muted,fontSize:13 }}>"{search}" not found</span>
+                <Btn onClick={()=>{ setNewProductModal("MANUAL-"+Date.now()); setNewProd({name:search,price:"",category:"Others"}); setSearch(""); }} color={G.green} small>
+                  <Icon name="plus" size={13} color={G.white}/> Add
+                </Btn>
+              </div>
+            ) : (
+              <div style={{ display:"grid",gridTemplateColumns:"1fr 1fr",gap:7 }}>
+                {filteredProds.map(p=>(
+                  <button key={p.id} onClick={()=>handleTap(p)}
+                    style={{ background:p.is_timbang?`${G.orange}18`:G.mid,border:`1.5px solid ${p.is_timbang?`${G.orange}55`:G.border}`,borderRadius:10,padding:"9px 11px",cursor:"pointer",display:"flex",flexDirection:"column",gap:3,textAlign:"left" }}>
+                    <div style={{ display:"flex",alignItems:"center",gap:4 }}>
+                      {p.is_timbang && <span style={{ fontSize:12 }}>⚖️</span>}
+                      <span style={{ color:G.text,fontWeight:600,fontSize:12,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap",maxWidth:120 }}>{p.name}</span>
+                    </div>
+                    <span style={{ color:p.is_timbang?G.orange:G.bright,fontWeight:800,fontSize:13 }}>{fmt(p.price)}{p.is_timbang?"/kg":""}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        <div ref={cartScrollRef} style={{ flex:1,overflowY:"auto",padding:"10px 14px 0" }}>
           {cart.length === 0 ? (
             <div style={{ textAlign:"center",padding:"40px 20px",color:G.muted }}>
               <div style={{ marginBottom:12,opacity:0.4 }}><Icon name="cart" size={56} color={G.muted}/></div>
@@ -446,7 +531,12 @@ export default function App() {
             <>
               <div style={{ display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:8 }}>
                 <span style={{ color:G.muted,fontSize:11,fontWeight:700,textTransform:"uppercase",letterSpacing:1 }}>{cart.length} item{cart.length!==1?"s":""} · {cart.reduce((s,i)=>s+i.qty,0)} pcs</span>
-                <button onClick={()=>setCart([])} style={{ background:"none",border:"none",cursor:"pointer",color:G.red,fontSize:12,fontWeight:600,display:"flex",alignItems:"center",gap:4 }}><Icon name="trash" size={12} color={G.red}/> Clear all</button>
+                <div style={{ display:"flex",alignItems:"center",gap:8 }}>
+                  <button onClick={()=>setChargeModal(true)} style={{ background:`${G.blue}22`,border:`1px solid ${G.blue}44`,borderRadius:7,padding:"3px 9px",cursor:"pointer",color:G.blue,fontSize:12,fontWeight:700,display:"flex",alignItems:"center",gap:4 }}>
+                    <Icon name="plus" size={12} color={G.blue}/> Add Charge
+                  </button>
+                  <button onClick={()=>setCart([])} style={{ background:"none",border:"none",cursor:"pointer",color:G.red,fontSize:12,fontWeight:600,display:"flex",alignItems:"center",gap:4 }}><Icon name="trash" size={12} color={G.red}/> Clear all</button>
+                </div>
               </div>
               {cart.map(item=>(
                 <div key={item.barcode} style={{ ...sCard,padding:"12px 14px" }}>
@@ -474,11 +564,7 @@ export default function App() {
           )}
         </div>
         <div style={{ flexShrink:0,borderTop:`2px solid ${G.border}`,background:G.mid,padding:14 }}>
-          {cart.length > 0 && (
-            <div style={{ marginBottom:10,display:"flex",gap:6,flexWrap:"wrap" }}>
-              {cart.map(i=>(<span key={i.barcode} style={{ background:G.card,color:G.muted,fontSize:11,padding:"2px 8px",borderRadius:20,border:`1px solid ${G.border}` }}>{i.label || `${i.name} ×${i.qty}`}</span>))}
-            </div>
-          )}
+
           <div style={{ display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:12 }}>
             <div>
               <div style={{ color:G.muted,fontSize:11,fontWeight:700,textTransform:"uppercase",letterSpacing:1 }}>Total</div>
@@ -614,49 +700,119 @@ export default function App() {
   // ─── UTANG TAB ────────────────────────────────────────────────────────────
   const UtangTab = () => {
     const [search, setSearch] = useState("");
+    const [activeView, setActiveView] = useState("debts"); // "debts" | "creditlist"
     const filtered = debts.filter(d => d.name.toLowerCase().includes(search.toLowerCase()));
+    const filteredCredit = creditCustomers.filter(c => c.name.toLowerCase().includes(search.toLowerCase()));
+
     return (
       <div>
         <div style={sHeader}>
           <div style={{ display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:8 }}>
-            <div style={{ fontWeight:700,fontSize:18,color:G.text }}>Utang List</div>
-            <div style={{ color:G.muted,fontSize:13 }}>Total: <span style={{ color:G.orange,fontWeight:700 }}>{fmt(totalDebt)}</span></div>
+            <div style={{ fontWeight:700,fontSize:18,color:G.text }}>Utang</div>
+            {activeView==="debts"
+              ? <div style={{ color:G.muted,fontSize:13 }}>Balance: <span style={{ color:G.orange,fontWeight:700 }}>{fmt(totalDebt)}</span></div>
+              : <button onClick={()=>setCreditMgmtModal(true)} style={{ background:G.green,border:"none",borderRadius:10,padding:"7px 13px",cursor:"pointer",display:"flex",alignItems:"center",gap:6,color:G.white,fontWeight:700,fontSize:12 }}>
+                  <Icon name="plus" size={14} color={G.white}/> Add
+                </button>
+            }
           </div>
-          <input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Search name..."
+          {/* Toggle */}
+          <div style={{ display:"flex",gap:6,marginBottom:8 }}>
+            {[{id:"creditlist",label:"📋 Credit List",count:creditCustomers.length},{id:"debts",label:"💸 Debts",count:debts.length}].map(v=>(
+              <button key={v.id} onClick={()=>{setActiveView(v.id);setSearch("");}}
+                style={{ flex:1,background:activeView===v.id?(v.id==="creditlist"?G.green:G.orange):"transparent",border:`1px solid ${activeView===v.id?(v.id==="creditlist"?G.bright:G.orange):G.border}`,borderRadius:8,padding:"7px 0",color:activeView===v.id?G.white:G.muted,fontSize:12,fontWeight:700,cursor:"pointer" }}>
+                {v.label} <span style={{ opacity:0.7,fontSize:11 }}>({v.count})</span>
+              </button>
+            ))}
+          </div>
+          <input value={search} onChange={e=>setSearch(e.target.value)} placeholder={activeView==="creditlist"?"Search credit list...":"Search debtor name..."}
             style={{ width:"100%",background:G.dark,border:`1.5px solid ${G.border}`,borderRadius:10,padding:"9px 14px",color:G.text,fontSize:14,outline:"none",boxSizing:"border-box" }}/>
         </div>
+
         <div style={sSection}>
-          {debts.length===0 ? (
-            <div style={{ textAlign:"center",padding:"50px 20px",color:G.muted }}>
-              <Icon name="utang" size={48} color={G.border}/>
-              <div style={{ marginTop:12,fontSize:15,fontWeight:600 }}>No utang records</div>
-            </div>
-          ) : filtered.length===0 ? (
-            <div style={{ textAlign:"center",padding:"40px 20px",color:G.muted,fontSize:14 }}>No match for "{search}"</div>
-          ) : filtered.map(d=>(
-            <div key={d.id} style={sCard}>
-              <div style={{ display:"flex",justifyContent:"space-between",alignItems:"flex-start",marginBottom:10 }}>
-                <div style={{ display:"flex",alignItems:"center",gap:10,flex:1,minWidth:0 }}>
-                  <div style={{ background:`${G.orange}22`,borderRadius:20,width:40,height:40,display:"flex",alignItems:"center",justifyContent:"center",flexShrink:0 }}><Icon name="user" size={18} color={G.orange}/></div>
-                  <div style={{ minWidth:0 }}>
-                    <div style={{ display:"flex",alignItems:"center",gap:6 }}>
-                      <div style={{ color:G.text,fontWeight:700,fontSize:15,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap" }}>{d.name}</div>
-                      <button onClick={()=>{setEditDebtModal(d);setEditDebtName(d.name);}} style={{ background:G.mid,border:`1px solid ${G.border}`,borderRadius:6,padding:"3px 6px",cursor:"pointer",display:"flex",flexShrink:0 }}><Icon name="edit" size={12} color={G.muted}/></button>
+
+          {/* ── CREDIT LIST VIEW ────────────────────────────────────────── */}
+          {activeView==="creditlist" && (
+            <>
+              {/* Info card */}
+              <div style={{ background:`${G.green}11`,border:`1px solid ${G.green}33`,borderRadius:12,padding:"10px 14px",marginBottom:12,display:"flex",alignItems:"flex-start",gap:10 }}>
+                <span style={{ fontSize:18,flexShrink:0 }}>📒</span>
+                <div style={{ fontSize:12,color:G.muted,lineHeight:1.6 }}>
+                  <span style={{ color:G.bright,fontWeight:700 }}>Kini ang notebook sa utang.</span><br/>
+                  I-lista daan ang ngalan sa customer diri para maka-proceed sa utang sa POS. Kung wala sa lista, dili pwede mag-utang.
+                </div>
+              </div>
+
+              {creditCustomers.length===0 ? (
+                <div style={{ textAlign:"center",padding:"50px 20px",color:G.muted }}>
+                  <div style={{ fontSize:40,marginBottom:12,opacity:0.5 }}>📒</div>
+                  <div style={{ fontSize:15,fontWeight:600,marginBottom:6 }}>Walay credit list pa</div>
+                  <div style={{ fontSize:12,marginBottom:16 }}>I-add ang mga customer nga pwede mag-utang</div>
+                  <Btn onClick={()=>setCreditMgmtModal(true)} color={G.green} small><Icon name="plus" size={14} color={G.white}/> Add sa Credit List</Btn>
+                </div>
+              ) : filteredCredit.length===0 ? (
+                <div style={{ textAlign:"center",padding:"30px 20px",color:G.muted,fontSize:14 }}>Walay match para "{search}"</div>
+              ) : filteredCredit.map((c,i)=>{
+                const debtRecord = debts.find(d=>d.name.toLowerCase()===c.name.toLowerCase());
+                return (
+                  <div key={c.id} style={{ ...sCard,display:"flex",alignItems:"center",gap:12 }}>
+                    <div style={{ background:`${G.green}22`,borderRadius:20,width:40,height:40,display:"flex",alignItems:"center",justifyContent:"center",flexShrink:0,fontWeight:900,fontSize:16,color:G.bright }}>
+                      {c.name.charAt(0).toUpperCase()}
                     </div>
-                    <div style={{ color:G.muted,fontSize:11 }}>{(d.history||[]).length} purchase{(d.history||[]).length!==1?"s":""}</div>
+                    <div style={{ flex:1,minWidth:0 }}>
+                      <div style={{ color:G.text,fontWeight:700,fontSize:15 }}>{c.name}</div>
+                      <div style={{ display:"flex",alignItems:"center",gap:8,flexWrap:"wrap" }}>
+                        {c.notes && <span style={{ color:G.muted,fontSize:11 }}>{c.notes}</span>}
+                        {debtRecord && <span style={{ background:`${G.orange}22`,color:G.orange,fontSize:10,fontWeight:700,padding:"1px 7px",borderRadius:10 }}>Utang: {fmt(debtRecord.balance)}</span>}
+                        {!debtRecord && <span style={{ background:`${G.bright}18`,color:G.bright,fontSize:10,fontWeight:700,padding:"1px 7px",borderRadius:10 }}>Bayad na</span>}
+                      </div>
+                    </div>
+                    <button onClick={()=>removeCreditCustomer(c.id,c.name)}
+                      style={{ background:"rgba(239,83,80,0.1)",border:"none",borderRadius:8,padding:"7px 9px",cursor:"pointer",display:"flex",flexShrink:0 }}>
+                      <Icon name="trash" size={14} color={G.red}/>
+                    </button>
+                  </div>
+                );
+              })}
+            </>
+          )}
+
+          {/* ── DEBTS VIEW ────────────────────────────────────────────────── */}
+          {activeView==="debts" && (
+            <>
+              {debts.length===0 ? (
+                <div style={{ textAlign:"center",padding:"50px 20px",color:G.muted }}>
+                  <Icon name="utang" size={48} color={G.border}/>
+                  <div style={{ marginTop:12,fontSize:15,fontWeight:600 }}>No utang records</div>
+                </div>
+              ) : filtered.length===0 ? (
+                <div style={{ textAlign:"center",padding:"40px 20px",color:G.muted,fontSize:14 }}>No match for "{search}"</div>
+              ) : filtered.map(d=>(
+                <div key={d.id} style={sCard}>
+                  <div style={{ display:"flex",justifyContent:"space-between",alignItems:"flex-start",marginBottom:10 }}>
+                    <div style={{ display:"flex",alignItems:"center",gap:10,flex:1,minWidth:0 }}>
+                      <div style={{ background:`${G.orange}22`,borderRadius:20,width:40,height:40,display:"flex",alignItems:"center",justifyContent:"center",flexShrink:0 }}><Icon name="user" size={18} color={G.orange}/></div>
+                      <div style={{ minWidth:0 }}>
+                        <div style={{ display:"flex",alignItems:"center",gap:6 }}>
+                          <div style={{ color:G.text,fontWeight:700,fontSize:15,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap" }}>{d.name}</div>
+                          <button onClick={()=>{setEditDebtModal(d);setEditDebtName(d.name);}} style={{ background:G.mid,border:`1px solid ${G.border}`,borderRadius:6,padding:"3px 6px",cursor:"pointer",display:"flex",flexShrink:0 }}><Icon name="edit" size={12} color={G.muted}/></button>
+                        </div>
+                        <div style={{ color:G.muted,fontSize:11 }}>{(d.history||[]).length} purchase{(d.history||[]).length!==1?"s":""}</div>
+                      </div>
+                    </div>
+                    <div style={{ textAlign:"right",flexShrink:0,marginLeft:8 }}>
+                      <div style={{ color:G.orange,fontWeight:800,fontSize:18 }}>{fmt(d.balance)}</div>
+                      <div style={{ color:G.muted,fontSize:10,textTransform:"uppercase" }}>UNPAID</div>
+                    </div>
+                  </div>
+                  <div style={{ display:"grid",gridTemplateColumns:"1fr 1fr",gap:8 }}>
+                    <Btn onClick={()=>{setDebtPayModal(d);setPayAmount("");}} color={G.green} small><Icon name="pay" size={13} color={G.white}/> Pay</Btn>
+                    <Btn onClick={()=>setDebtHistModal(d)} color={G.mid} small style={{ border:`1px solid ${G.border}` }}><Icon name="history" size={13} color={G.muted}/> History</Btn>
                   </div>
                 </div>
-                <div style={{ textAlign:"right",flexShrink:0,marginLeft:8 }}>
-                  <div style={{ color:G.orange,fontWeight:800,fontSize:18 }}>{fmt(d.balance)}</div>
-                  <div style={{ color:G.muted,fontSize:10,textTransform:"uppercase" }}>UNPAID</div>
-                </div>
-              </div>
-              <div style={{ display:"grid",gridTemplateColumns:"1fr 1fr",gap:8 }}>
-                <Btn onClick={()=>{setDebtPayModal(d);setPayAmount("");}} color={G.green} small><Icon name="pay" size={13} color={G.white}/> Pay</Btn>
-                <Btn onClick={()=>setDebtHistModal(d)} color={G.mid} small style={{ border:`1px solid ${G.border}` }}><Icon name="history" size={13} color={G.muted}/> History</Btn>
-              </div>
-            </div>
-          ))}
+              ))}
+            </>
+          )}
         </div>
       </div>
     );
@@ -1074,7 +1230,7 @@ export default function App() {
 
       {scanning && <ScannerView onScan={handleScan} onClose={()=>setScanning(false)}/>}
 
-      {tab==="pos"      && <POSTab/>}
+      {tab==="pos"      && renderPOSTab()}
       {tab==="home"     && <HomeTab/>}
       {tab==="products" && <ProductsTab/>}
       {tab==="utang"    && <UtangTab/>}
@@ -1207,37 +1363,126 @@ export default function App() {
         </Btn>
       </Modal>
 
-      {/* UTANG MODAL */}
-      <Modal open={utangModal} onClose={()=>setUtangModal(false)} title="Record as Utang">
+      {/* UTANG MODAL — pick from Credit List OR quick-add inline */}
+      <Modal open={utangModal} onClose={()=>{setUtangModal(false);setSelectedDebtor(null);setCreditSearch("");setNewCreditNotes("");}} title="Record as Utang">
         <div style={{ textAlign:"center",marginBottom:14 }}>
           <div style={{ color:G.orange,fontSize:34,fontWeight:900,letterSpacing:-1 }}>{fmt(cartTotal)}</div>
         </div>
-        <Input label="Customer Name" value={utangName} onChange={setUtangName} placeholder="Enter name..." autoFocus/>
-        {utangName.trim().length>0 && (() => {
-          const matches = debts.filter(d=>d.name.toLowerCase().includes(utangName.toLowerCase()));
-          const exactMatch = debts.find(d=>d.name.toLowerCase()===utangName.toLowerCase());
-          return matches.length>0 && !exactMatch ? (
-            <div style={{ background:G.mid,border:`1px solid ${G.border}`,borderRadius:10,marginBottom:12,overflow:"hidden" }}>
-              {matches.map(d=>(
-                <button key={d.id} onClick={()=>setUtangName(d.name)}
-                  style={{ width:"100%",background:"none",border:"none",borderBottom:`1px solid ${G.border}`,padding:"10px 14px",cursor:"pointer",display:"flex",justifyContent:"space-between",alignItems:"center",textAlign:"left" }}>
-                  <div>
-                    <div style={{ color:G.text,fontWeight:700,fontSize:14 }}>{d.name}</div>
-                    <div style={{ color:G.muted,fontSize:11 }}>{(d.history||[]).length} purchase{(d.history||[]).length!==1?"s":""}</div>
+
+        {/* Search / type name */}
+        <div style={{ marginBottom:10 }}>
+          <div style={{ color:G.muted,fontSize:11,fontWeight:700,letterSpacing:1,textTransform:"uppercase",marginBottom:6 }}>
+            {creditCustomers.length===0 ? "Ngalan sa Customer" : "Search or Type Bag-ong Ngalan"}
+          </div>
+          <div style={{ position:"relative" }}>
+            <div style={{ position:"absolute",left:12,top:"50%",transform:"translateY(-50%)",pointerEvents:"none" }}><Icon name="search" size={14} color={G.muted}/></div>
+            <input value={creditSearch} onChange={e=>{setCreditSearch(e.target.value);setSelectedDebtor(null);}}
+              placeholder="Type ngalan sa customer..." autoFocus
+              style={{ width:"100%",background:G.mid,border:`1.5px solid ${selectedDebtor?G.orange:G.border}`,borderRadius:10,padding:"11px 12px 11px 34px",color:G.text,fontSize:14,outline:"none",boxSizing:"border-box" }}/>
+            {creditSearch && <button onClick={()=>{setCreditSearch("");setSelectedDebtor(null);}} style={{ position:"absolute",right:10,top:"50%",transform:"translateY(-50%)",background:"none",border:"none",cursor:"pointer",padding:2 }}><Icon name="x" size={14} color={G.muted}/></button>}
+          </div>
+        </div>
+
+        {/* Existing credit list matches */}
+        {creditSearch.trim().length > 0 && (() => {
+          const matches = creditCustomers.filter(c=>c.name.toLowerCase().includes(creditSearch.toLowerCase()));
+          const exactMatch = creditCustomers.find(c=>c.name.toLowerCase()===creditSearch.trim().toLowerCase());
+          return (
+            <>
+              {/* Show matching list */}
+              {matches.length > 0 && !selectedDebtor && (
+                <div style={{ background:G.dark,border:`1px solid ${G.border}`,borderRadius:12,overflow:"hidden",marginBottom:10,maxHeight:180,overflowY:"auto" }}>
+                  {matches.map(c => {
+                    const debtRecord = debts.find(d=>d.name.toLowerCase()===c.name.toLowerCase());
+                    return (
+                      <button key={c.id} onClick={()=>{setSelectedDebtor(c);setCreditSearch("");}}
+                        style={{ width:"100%",background:"none",border:"none",borderBottom:`1px solid ${G.border}`,padding:"10px 14px",cursor:"pointer",display:"flex",justifyContent:"space-between",alignItems:"center",textAlign:"left" }}>
+                        <div style={{ display:"flex",alignItems:"center",gap:10 }}>
+                          <div style={{ background:`${G.green}22`,borderRadius:"50%",width:32,height:32,display:"flex",alignItems:"center",justifyContent:"center",flexShrink:0,fontWeight:900,fontSize:13,color:G.bright }}>
+                            {c.name.charAt(0).toUpperCase()}
+                          </div>
+                          <div>
+                            <div style={{ color:G.text,fontWeight:700,fontSize:14 }}>{c.name}</div>
+                            {c.notes && <div style={{ color:G.muted,fontSize:11 }}>{c.notes}</div>}
+                          </div>
+                        </div>
+                        {debtRecord
+                          ? <div style={{ color:G.orange,fontSize:12,fontWeight:700 }}>{fmt(debtRecord.balance)}</div>
+                          : <div style={{ color:G.bright,fontSize:11,fontWeight:600 }}>Bayad na</div>}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* No match OR new name — inline quick add */}
+              {!exactMatch && !selectedDebtor && (
+                <div style={{ background:`${G.green}11`,border:`1px solid ${G.green}33`,borderRadius:12,padding:"12px 14px",marginBottom:10 }}>
+                  <div style={{ color:G.bright,fontWeight:700,fontSize:13,marginBottom:6 }}>
+                    ➕ "{creditSearch.trim()}" — Bag-ong Customer
                   </div>
-                  <div style={{ color:G.orange,fontWeight:700,fontSize:14 }}>{fmt(d.balance)}</div>
-                </button>
-              ))}
-            </div>
-          ) : null;
+                  <div style={{ color:G.muted,fontSize:11,marginBottom:10 }}>Wala pa sa Credit List. I-add daan unya i-select awtomatiko.</div>
+                  <Input label="Notes (optional)" value={newCreditNotes} onChange={setNewCreditNotes} placeholder="e.g. suki, neighbor..."/>
+                  <Btn onClick={()=>addCreditCustomerAndSelect(creditSearch.trim(), newCreditNotes)} color={G.green} full disabled={!creditSearch.trim()||syncing}>
+                    <Icon name="plus" size={15} color={G.white}/> {syncing?"Saving...":"Add sa Credit List & Select"}
+                  </Btn>
+                </div>
+              )}
+            </>
+          );
         })()}
-        {utangName && debts.find(d=>d.name.toLowerCase()===utangName.toLowerCase()) && (
-          <div style={{ background:`${G.orange}11`,border:`1px solid ${G.orange}33`,borderRadius:10,padding:"9px 13px",marginBottom:12,fontSize:13,color:G.orange }}>
-            Existing — balance: {fmt(debts.find(d=>d.name.toLowerCase()===utangName.toLowerCase())?.balance)}
+
+        {/* Empty state — no credit list yet, just show quick add inline */}
+        {creditCustomers.length === 0 && creditSearch.trim().length === 0 && (
+          <div style={{ background:`${G.green}11`,border:`1px solid ${G.green}33`,borderRadius:12,padding:"12px 14px",marginBottom:10 }}>
+            <div style={{ color:G.muted,fontSize:12,marginBottom:4 }}>📒 Type ang ngalan sa customer sa taas para ma-add sa Credit List ug ma-select dayon.</div>
           </div>
         )}
-        <Btn onClick={processUtang} color={G.orange} full disabled={!utangName.trim()||syncing}>
-          <Icon name="utang" size={16} color={G.white}/> {syncing?"Saving...":"Confirm Utang"}
+
+        {/* Existing list (show when not searching) */}
+        {creditCustomers.length > 0 && creditSearch.trim().length === 0 && !selectedDebtor && (
+          <div style={{ background:G.dark,border:`1px solid ${G.border}`,borderRadius:12,overflow:"hidden",marginBottom:10,maxHeight:200,overflowY:"auto" }}>
+            {creditCustomers.map(c => {
+              const debtRecord = debts.find(d=>d.name.toLowerCase()===c.name.toLowerCase());
+              return (
+                <button key={c.id} onClick={()=>setSelectedDebtor(c)}
+                  style={{ width:"100%",background:"none",border:"none",borderBottom:`1px solid ${G.border}`,padding:"10px 14px",cursor:"pointer",display:"flex",justifyContent:"space-between",alignItems:"center",textAlign:"left" }}>
+                  <div style={{ display:"flex",alignItems:"center",gap:10 }}>
+                    <div style={{ background:`${G.green}22`,borderRadius:"50%",width:32,height:32,display:"flex",alignItems:"center",justifyContent:"center",flexShrink:0,fontWeight:900,fontSize:13,color:G.bright }}>
+                      {c.name.charAt(0).toUpperCase()}
+                    </div>
+                    <div>
+                      <div style={{ color:G.text,fontWeight:700,fontSize:14 }}>{c.name}</div>
+                      {c.notes && <div style={{ color:G.muted,fontSize:11 }}>{c.notes}</div>}
+                    </div>
+                  </div>
+                  {debtRecord
+                    ? <div style={{ color:G.orange,fontSize:12,fontWeight:700 }}>{fmt(debtRecord.balance)}</div>
+                    : <div style={{ color:G.bright,fontSize:11,fontWeight:600 }}>Bayad na</div>}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {/* Selected customer summary */}
+        {selectedDebtor && (
+          <div style={{ background:`${G.orange}11`,border:`1px solid ${G.orange}44`,borderRadius:10,padding:"10px 14px",marginBottom:12,display:"flex",justifyContent:"space-between",alignItems:"center" }}>
+            <div>
+              <div style={{ color:G.orange,fontWeight:700,fontSize:14 }}>✓ {selectedDebtor.name}</div>
+              {debts.find(d=>d.name.toLowerCase()===selectedDebtor.name.toLowerCase()) ? (
+                <div style={{ color:G.muted,fontSize:11 }}>
+                  Balance: {fmt(debts.find(d=>d.name.toLowerCase()===selectedDebtor.name.toLowerCase())?.balance)}
+                  {" → "}{fmt((debts.find(d=>d.name.toLowerCase()===selectedDebtor.name.toLowerCase())?.balance||0)+cartTotal)}
+                </div>
+              ) : <div style={{ color:G.muted,fontSize:11 }}>Bag-ong debtor</div>}
+            </div>
+            <button onClick={()=>{setSelectedDebtor(null);}} style={{ background:"none",border:"none",cursor:"pointer" }}><Icon name="x" size={16} color={G.muted}/></button>
+          </div>
+        )}
+
+        <Btn onClick={processUtang} color={G.orange} full disabled={!selectedDebtor||syncing}>
+          <Icon name="utang" size={16} color={G.white}/> {syncing?"Saving...":selectedDebtor?`Confirm Utang — ${selectedDebtor.name}`:"Type ngalan unya i-select"}
         </Btn>
       </Modal>
 
@@ -1249,15 +1494,90 @@ export default function App() {
         </div>
         <Input label="Amount to Pay (₱)" value={payAmount} onChange={setPayAmount} type="number" placeholder="0.00" autoFocus/>
         {parseFloat(payAmount)>0 && (
-          <div style={{ background:`${G.bright}11`,border:`1px solid ${G.bright}33`,borderRadius:12,padding:"12px 16px",textAlign:"center",marginBottom:12 }}>
-            <div style={{ color:G.muted,fontSize:12 }}>Remaining</div>
-            <div style={{ color:parseFloat(payAmount)>=(debtPayModal?.balance||0)?G.bright:G.orange,fontSize:26,fontWeight:900 }}>
-              {fmt(Math.max(0,(debtPayModal?.balance||0)-parseFloat(payAmount)))}
+          <div style={{ display:"flex",gap:10,marginBottom:12 }}>
+            <div style={{ flex:1,background:`${G.bright}11`,border:`1px solid ${G.bright}33`,borderRadius:12,padding:"12px 10px",textAlign:"center" }}>
+              <div style={{ color:G.muted,fontSize:11 }}>Remaining</div>
+              <div style={{ color:parseFloat(payAmount)>=(debtPayModal?.balance||0)?G.bright:G.orange,fontSize:22,fontWeight:900 }}>
+                {fmt(Math.max(0,(debtPayModal?.balance||0)-parseFloat(payAmount)))}
+              </div>
             </div>
+            {parseFloat(payAmount)>(debtPayModal?.balance||0) && (
+              <div style={{ flex:1,background:`${G.green}18`,border:`1px solid ${G.green}44`,borderRadius:12,padding:"12px 10px",textAlign:"center" }}>
+                <div style={{ color:G.muted,fontSize:11 }}>Sukli</div>
+                <div style={{ color:G.bright,fontSize:22,fontWeight:900 }}>
+                  {fmt(parseFloat(payAmount)-(debtPayModal?.balance||0))}
+                </div>
+              </div>
+            )}
           </div>
         )}
         <Btn onClick={payDebt} color={G.green} full disabled={!parseFloat(payAmount)||syncing}>
           <Icon name="check" size={16} color={G.white}/> {syncing?"Saving...":"Confirm Payment"}
+        </Btn>
+      </Modal>
+
+      {/* ADD CHARGE MODAL */}
+      <Modal open={chargeModal} onClose={()=>{ setChargeModal(false); setChargeInput(""); setChargeName(""); }} title="Add Extra Charge">
+        <div style={{ textAlign:"center",marginBottom:14,color:G.muted,fontSize:13 }}>
+          Magdugmog ug extra charge sa cart (e.g. bag, packaging, etc.)
+        </div>
+        <Input label="Label (optional)" value={chargeName} onChange={setChargeName} placeholder="e.g. Candy, Bag, Packaging..."/>
+        <Input label="Amount (₱)" value={chargeInput} onChange={setChargeInput} type="number" placeholder="10.00"/>
+        <div style={{ display:"flex",gap:8,marginBottom:12,flexWrap:"wrap" }}>
+          {[5,10,20,50].map(a=>(
+            <button key={a} onClick={()=>setChargeInput(String(a))}
+              style={{ flex:1,minWidth:50,background:chargeInput===String(a)?G.blue:`${G.blue}18`,border:`1px solid ${G.blue}44`,borderRadius:8,padding:"8px 0",cursor:"pointer",color:chargeInput===String(a)?G.white:G.blue,fontWeight:700,fontSize:14 }}>
+              +₱{a}
+            </button>
+          ))}
+        </div>
+        <Btn onClick={()=>{ addCharge(); setChargeModal(false); setChargeInput(""); setChargeName(""); }} color={G.blue} full disabled={!parseFloat(chargeInput)||parseFloat(chargeInput)<=0}>
+          <Icon name="plus" size={16} color={G.white}/> Add to Cart
+        </Btn>
+      </Modal>
+
+      {/* QTY MODAL — for regular products */}
+      <Modal open={!!qtyModal} onClose={()=>setQtyModal(null)} title={qtyModal?.name||""}>
+        <div style={{ background:`${G.green}11`,border:`1px solid ${G.green}33`,borderRadius:10,padding:"10px 14px",marginBottom:14,textAlign:"center" }}>
+          <div style={{ color:G.muted,fontSize:12,marginBottom:2 }}>Price each</div>
+          <div style={{ color:G.bright,fontSize:22,fontWeight:800 }}>{fmt(qtyModal?.price||0)}</div>
+        </div>
+        <div style={{ marginBottom:12 }}>
+          <div style={{ color:G.muted,fontSize:11,marginBottom:8,fontWeight:700,textTransform:"uppercase",letterSpacing:1 }}>Quick Quantity:</div>
+          <div style={{ display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:8 }}>
+            {[1,2,3,4,5,6,7,8,10].map(n=>(
+              <button key={n} onClick={()=>setQtyInput(String(n))}
+                style={{ background:qtyInput===String(n)?G.green:G.mid,border:`1.5px solid ${qtyInput===String(n)?G.bright:G.border}`,borderRadius:10,padding:"10px 0",color:qtyInput===String(n)?G.white:G.text,fontWeight:700,fontSize:16,cursor:"pointer",textAlign:"center" }}>
+                {n}
+              </button>
+            ))}
+          </div>
+        </div>
+        <div style={{ marginBottom:14 }}>
+          <div style={{ color:G.muted,fontSize:11,marginBottom:6,fontWeight:700,textTransform:"uppercase",letterSpacing:1 }}>Or type quantity:</div>
+          <input type="number" value={qtyInput} onChange={e=>setQtyInput(e.target.value)} min="1"
+            style={{ width:"100%",background:G.mid,border:`1.5px solid ${G.border}`,borderRadius:10,padding:"11px 14px",color:G.text,fontSize:15,outline:"none",boxSizing:"border-box" }}/>
+        </div>
+        {parseInt(qtyInput)>0 && qtyModal && (
+          <div style={{ background:`${G.bright}11`,border:`1px solid ${G.bright}33`,borderRadius:12,padding:"10px 16px",textAlign:"center",marginBottom:14 }}>
+            <div style={{ color:G.muted,fontSize:12 }}>{qtyInput} × {fmt(qtyModal.price)}</div>
+            <div style={{ color:G.bright,fontSize:28,fontWeight:900 }}>{fmt(parseInt(qtyInput)*qtyModal.price)}</div>
+          </div>
+        )}
+        <Btn onClick={()=>{
+          const qty = parseInt(qtyInput)||1;
+          const prod = qtyModal;
+          setCart(prev => {
+            const ex = prev.find(i => i.barcode === prod.barcode);
+            if (ex) return prev.map(i => i.barcode===prod.barcode ? {...i,qty:i.qty+qty} : i);
+            return [...prev, { ...prod, qty }];
+          });
+          setShowGrid(false);
+          showToast(`✅ ${prod.name} ×${qty} added!`);
+          setQtyModal(null); setQtyInput("1");
+        }} color={G.green} full disabled={!parseInt(qtyInput)||parseInt(qtyInput)<1}>
+          <Icon name="check" size={16} color={G.white}/>
+          {parseInt(qtyInput)>0&&qtyModal ? `Add ×${qtyInput} — ${fmt(parseInt(qtyInput)*qtyModal.price)}` : "Select quantity"}
         </Btn>
       </Modal>
 
@@ -1275,16 +1595,61 @@ export default function App() {
           <div style={{ color:G.muted,fontSize:11,marginBottom:4 }}>TOTAL BALANCE</div>
           <div style={{ color:G.orange,fontSize:28,fontWeight:900 }}>{fmt(debtHistModal?.balance||0)}</div>
         </div>
+        {(debtHistModal?.history||[]).length===0 && (
+          <div style={{ textAlign:"center",padding:"20px",color:G.muted,fontSize:13 }}>No history yet</div>
+        )}
         {(debtHistModal?.history||[]).map((h,i)=>(
-          <div key={i} style={{ borderBottom:`1px solid ${G.border}`,padding:"10px 0" }}>
-            <div style={{ display:"flex",justifyContent:"space-between" }}>
-              <div style={{ color:G.text,fontSize:13 }}>{h.items?.map(x=>`${x.name} ×${x.qty}`).join(", ").slice(0,36)}</div>
-              <div style={{ color:G.orange,fontWeight:700 }}>{fmt(h.total)}</div>
+          <div key={i} style={{ borderBottom:`1px solid ${G.border}`,padding:"12px 0" }}>
+            <div style={{ display:"flex",justifyContent:"space-between",alignItems:"flex-start",marginBottom:6 }}>
+              <div style={{ color:G.muted,fontSize:11 }}>{new Date(h.date).toLocaleString("en-PH",{month:"short",day:"numeric",year:"numeric",hour:"2-digit",minute:"2-digit"})}</div>
+              <div style={{ color:G.orange,fontWeight:800,fontSize:15 }}>{fmt(h.total)}</div>
             </div>
-            <div style={{ color:G.muted,fontSize:11,marginTop:3 }}>{new Date(h.date).toLocaleString("en-PH",{month:"short",day:"numeric",year:"numeric",hour:"2-digit",minute:"2-digit"})}</div>
+            {(h.items||[]).length>0 ? (
+              <div style={{ background:G.mid,borderRadius:8,padding:"8px 10px" }}>
+                {(h.items||[]).map((x,j)=>(
+                  <div key={j} style={{ display:"flex",justifyContent:"space-between",alignItems:"center",paddingBottom:j<h.items.length-1?4:0,marginBottom:j<h.items.length-1?4:0,borderBottom:j<h.items.length-1?`1px solid ${G.border}`:"none" }}>
+                    <span style={{ color:G.text,fontSize:13 }}>{x.name}{x.label?"":`  ×${x.qty}`}</span>
+                    <span style={{ color:G.bright,fontSize:13,fontWeight:700 }}>{fmt((x.price||0)*(x.qty||1))}</span>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div style={{ color:G.muted,fontSize:12,fontStyle:"italic" }}>No item details saved</div>
+            )}
           </div>
         ))}
       </Modal>
+
+      {/* CREDIT CUSTOMER MANAGEMENT MODAL */}
+      <Modal open={creditMgmtModal} onClose={()=>{setCreditMgmtModal(false);setNewCreditName("");setNewCreditNotes("");}} title="Add sa Credit List">
+        <div style={{ background:`${G.green}11`,border:`1px solid ${G.green}33`,borderRadius:10,padding:"10px 14px",marginBottom:14,fontSize:12,color:G.muted,lineHeight:1.6 }}>
+          📒 Isulat ang ngalan sa customer nga <span style={{ color:G.bright,fontWeight:700 }}>pwede mag-utang</span>. Sama sa notebook — i-lista daan, dayon proceed sa utang sa POS.
+        </div>
+        <Input label="Ngalan sa Customer" value={newCreditName} onChange={setNewCreditName} placeholder="e.g. Juan dela Cruz" autoFocus/>
+        <Input label="Notes (optional)" value={newCreditNotes} onChange={setNewCreditNotes} placeholder="e.g. Suki, neighbor, etc."/>
+        {creditCustomers.length > 0 && (
+          <div style={{ marginBottom:14 }}>
+            <div style={{ color:G.muted,fontSize:11,fontWeight:700,letterSpacing:1,textTransform:"uppercase",marginBottom:8 }}>Naa nang sa Lista ({creditCustomers.length})</div>
+            <div style={{ background:G.dark,border:`1px solid ${G.border}`,borderRadius:10,overflow:"hidden",maxHeight:150,overflowY:"auto" }}>
+              {creditCustomers.map((c,i)=>(
+                <div key={c.id} style={{ display:"flex",justifyContent:"space-between",alignItems:"center",padding:"8px 12px",borderBottom:i<creditCustomers.length-1?`1px solid ${G.border}`:"none" }}>
+                  <div>
+                    <div style={{ color:G.text,fontSize:13,fontWeight:600 }}>{c.name}</div>
+                    {c.notes && <div style={{ color:G.muted,fontSize:11 }}>{c.notes}</div>}
+                  </div>
+                  <button onClick={()=>removeCreditCustomer(c.id,c.name)} style={{ background:"none",border:"none",cursor:"pointer",padding:4 }}>
+                    <Icon name="trash" size={13} color={G.red}/>
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+        <Btn onClick={addCreditCustomer} color={G.green} full disabled={!newCreditName.trim()||syncing}>
+          <Icon name="plus" size={16} color={G.white}/> {syncing?"Saving...":"Add sa Lista"}
+        </Btn>
+      </Modal>
+
     </div>
   );
 }
